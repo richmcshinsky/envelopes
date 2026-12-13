@@ -499,7 +499,7 @@ function viewHome() {
     h("div", { class: "value num" }, money(spendLeft, { cents: false })),
   ));
 
-  const grid = (list) => h("div", { class: "grid2" }, list.map(envCard));
+  const grid = (list) => h("div", { class: "grid3" }, list.map(envCard));
   if (everyday.length) main.append(h("div", { class: "section-title" }, "Everyday"), grid(everyday));
   if (fun.length) main.append(h("div", { class: "section-title" }, "Fun & personal"), grid(fun));
 
@@ -570,9 +570,10 @@ function envCard(e) {
   const n = envNumbers(e);
   const cls = n.status === "over" ? "over" : n.status === "warn" ? "warn" : "";
   return h("button", { class: "env " + cls, onclick: () => go("env/" + e.id) },
-    h("div", { class: "name" }, h("span", { class: "emoji" }, e.emoji), h("span", {}, e.name)),
-    h("div", { class: "left num" }, n.left < 0 ? money(-n.left) : money(n.left, { cents: false })),
-    h("div", { class: "of" }, n.left < 0 ? "over" : `left of ${money(n.planned, { cents: false })}`),
+    h("div", { class: "emoji big-emoji" }, e.emoji),
+    h("div", { class: "name" }, h("span", {}, e.name)),
+    h("div", { class: "left num" }, n.left < 0 ? money(-n.left, { cents: false }) : money(n.left, { cents: false })),
+    h("div", { class: "of" }, n.left < 0 ? "over" : `of ${money(n.planned, { cents: false })}`),
     bar(n.planned ? n.spent / n.planned : 0, cls, S.month === ymOf(todayISO()) ? n.frac : null),
   );
 }
