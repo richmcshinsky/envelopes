@@ -144,6 +144,10 @@ const realApi = {
     return { alloc, txs, totals };
   },
   async allocations(hh, ym) { return q(sb.from("allocations").select("envelope_id, amount").eq("household_id", hh).eq("month", ym)); },
+  async goalTx(ids) {
+    if (!ids.length) return [];
+    return q(sb.from("transactions").select("envelope_id, amount, created_at, occurred_on").in("envelope_id", ids));
+  },
   async addTx(row) { return q(sb.from("transactions").insert(row).select().single()); },
   async updateTx(id, patch) { return q(sb.from("transactions").update(patch).eq("id", id)); },
   async deleteTx(id) { return q(sb.from("transactions").delete().eq("id", id)); },
@@ -215,6 +219,7 @@ function makeDemoApi(seed) {
       return { alloc: db.allocations.filter((a) => a.month === ym), txs, totals };
     },
     async allocations(_hh, ym) { return db.allocations.filter((a) => a.month === ym); },
+    async goalTx(ids) { return db.transactions.filter((t) => ids.includes(t.envelope_id)); },
     async addTx(row) { const t = { id: id(), created_by: uid, created_at: new Date().toISOString(), ...row }; db.transactions.push(t); return t; },
     async updateTx(tid, patch) { Object.assign(db.transactions.find((t) => t.id === tid), patch); },
     async deleteTx(tid) { db.transactions = db.transactions.filter((t) => t.id !== tid); },
@@ -260,6 +265,7 @@ async function loadCore() {
   S.reminders = c.reminders;
   S.checkins = c.checkins;
   S.prefs = c.prefs;
+  S.goalTx = await api.goalTx(c.envelopes.filter((e) => e.kind === "goal").map((e) => e.id));
 }
 async function loadMonth() {
   const d = await api.monthData(S.hh, S.month);
@@ -290,8 +296,24 @@ function reloadSoon() { clearTimeout(reloadTimer); reloadTimer = setTimeout(relo
 
 /* ---------------- derived numbers ---------------- */
 const active = () => S.envelopes.filter((e) => !e.archived);
-const bySection = (sec) => active().filter((e) => e.section === sec && e.kind !== "bill");
+const bySection = (sec) => active().filter((e) => e.section === sec && (e.kind === "spend" || e.kind === "save"));
 const bills = () => active().filter((e) => e.kind === "bill");
+const goalEnvs = () => active().filter((e) => e.kind === "goal");
+const MONTH_LETTERS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const dueMonthsText = (e) => (e.due_months && e.due_months.length ? e.due_months.map((m) => MONTH_LETTERS[m - 1]).join(" & ") + " only" : "");
+function sortedBills(ym = S.month) {
+  const order = { late: 0, soon: 1, later: 2, anytime: 3, paid: 4, none: 5 };
+  return bills().map((e) => [e, billInfo(e, ym)]).filter(([, b]) => b.planned > 0)
+    .sort((a, b) => order[a[1].state] - order[b[1].state] || (a[1].due || "9").localeCompare(b[1].due || "9"));
+}
+function goalCurrent(g) {
+  const env = S.envelopes.find((e) => e.goal_id === g.id);
+  const base = Number(g.current_value);
+  if (!env || g.kind === "number") return base;
+  const since = g.baseline_at || g.updated_at;
+  const added = (S.goalTx || []).filter((t) => t.envelope_id === env.id && (!since || t.created_at > since)).reduce((n, t) => n + Number(t.amount), 0);
+  return round2(g.kind === "debt" ? base - added : base + added);
+}
 const memberName = (uid) => S.members.find((m) => m.user_id === uid)?.display_name || "";
 const hasPlan = (ym) => S.months.has(ym);
 
@@ -320,7 +342,8 @@ function billInfo(e, ym = S.month) {
   const due = e.due_day ? dueDate(ym, e.due_day) : null;
   const today = todayISO();
   let state = "later";
-  if (planned > 0 && left <= 0.004) state = "paid";
+  if (planned <= 0) state = "none";
+  else if (left <= 0.004) state = "paid";
   else if (due && due < today && ym <= ymOf(today)) state = "late";
   else if (due && due <= addDaysISO(today, 7)) state = "soon";
   else if (!due) state = "anytime";
@@ -470,7 +493,6 @@ function viewHome() {
 
   const everyday = bySection("Everyday");
   const fun = bySection("Fun & personal");
-  const saving = bySection("Saving up");
   const spendLeft = [...everyday, ...fun].reduce((n, e) => n + Math.max(0, envNumbers(e).left), 0);
   main.append(h("div", { class: "hero" },
     h("div", { class: "label" }, "Left to spend this month"),
@@ -480,21 +502,32 @@ function viewHome() {
   const grid = (list) => h("div", { class: "grid2" }, list.map(envCard));
   if (everyday.length) main.append(h("div", { class: "section-title" }, "Everyday"), grid(everyday));
   if (fun.length) main.append(h("div", { class: "section-title" }, "Fun & personal"), grid(fun));
-  if (saving.length) {
-    main.append(h("div", { class: "section-title" }, "Saving up", h("span", { class: "tiny" }, "carries over")),
-      h("div", { class: "list" }, saving.map(saveRow)));
-  }
-  const bl = bills().map((e) => [e, billInfo(e)]);
+
+  const bl = sortedBills();
   const paidCount = bl.filter(([, b]) => b.state === "paid").length;
-  const nextBill = bl.filter(([, b]) => b.state !== "paid" && b.due).sort((a, b) => a[1].due.localeCompare(b[1].due))[0];
-  main.append(h("div", { class: "section-title" }, "Bills"),
-    h("button", { class: "card row", style: "width:100%;border:0;text-align:left", onclick: () => go("bills") },
-      h("span", { class: "emoji", style: "font-size:26px" }, "📅"),
-      h("div", { class: "grow" },
-        h("div", { class: "bold" }, `${paidCount} of ${bl.length} paid`),
-        nextBill ? h("div", { class: "small muted" }, `Next: ${nextBill[0].name} ${money(nextBill[1].left)} · ${niceDate(nextBill[1].due)}`) : h("div", { class: "small muted" }, "All dated bills are paid")),
-      h("span", { class: "muted" }, "›")));
+  const late = bl.filter(([, b]) => b.state === "late").length;
+  const nextBill = bl.find(([, b]) => b.state !== "paid" && b.due);
+  const billSub = late ? `${late} late · ${paidCount} of ${bl.length} paid`
+    : nextBill ? `${paidCount} of ${bl.length} paid · next: ${nextBill[0].name} ${niceDate(nextBill[1].due, false)}`
+    : `${paidCount} of ${bl.length} paid`;
+  main.append(fold("bills", "📅 Bills", billSub, () => h("div", { class: "list" }, bl.map(([e, b]) => billRow(e, b)))));
+
+  const gl = goalEnvs().filter((e) => (S.alloc.get(e.id) || 0) > 0 || (S.spent.get(e.id) || 0) > 0);
+  if (gl.length) {
+    const toMove = gl.reduce((n, e) => n + Math.max(0, (S.alloc.get(e.id) || 0) - (S.spent.get(e.id) || 0)), 0);
+    main.append(fold("goals", "🎯 Goal transfers", toMove > 0.004 ? `${money(toMove)} still to move this month` : "All moved this month ✓",
+      () => h("div", { class: "list" }, gl.map((e) => billRow(e, billInfo(e))))));
+  }
   return out;
+}
+
+function fold(key, title, sub, body) {
+  const open = ls.get("fold-" + key, false);
+  return h("div", { class: "fold" + (open ? " open" : "") },
+    h("button", { class: "fold-head", "aria-expanded": String(open), onclick: () => { ls.set("fold-" + key, !open); S.keepScroll = true; render(); } },
+      h("div", { class: "grow" }, h("div", { class: "bold" }, title), sub ? h("div", { class: "small muted" }, sub) : null),
+      h("span", { class: "caret" }, "›")),
+    open ? body() : null);
 }
 
 function homeBanners() {
@@ -510,7 +543,7 @@ function homeBanners() {
   }
   const today = todayISO();
   if (S.month === ymOf(today) && hasPlan(S.month)) {
-    const due = bills().map((e) => [e, billInfo(e)]).filter(([, b]) => (b.state === "late") || (b.state === "soon" && b.due <= addDaysISO(today, 3)));
+    const due = bills().map((e) => [e, billInfo(e)]).filter(([, b]) => b.planned > 0 && ((b.state === "late") || (b.state === "soon" && b.due <= addDaysISO(today, 3))));
     if (due.length) {
       out.push(h("button", { class: "banner " + (due.some(([, b]) => b.state === "late") ? "red" : "amber"), onclick: () => go("bills") },
         h("span", { class: "big" }, "📅"),
@@ -543,28 +576,17 @@ function envCard(e) {
     bar(n.planned ? n.spent / n.planned : 0, cls, S.month === ymOf(todayISO()) ? n.frac : null),
   );
 }
-function saveRow(e) {
-  const n = envNumbers(e);
-  let meta = `+${money(n.planned, { cents: false })} this month`;
-  let fill = null;
-  if (e.target) {
-    const months = e.target_date ? Math.max(0, monthsBetween(S.month + "-01", e.target_date) - 1) : 0;
-    const onPace = n.balance + months * (e.default_amount || 0);
-    meta = `Needs ${money(e.target)} by ${niceDate(e.target_date, false)} · on pace for ${money(onPace, { cents: false })}`;
-    fill = n.balance / e.target;
-  }
-  return h("button", { class: "item", onclick: () => go("env/" + e.id) },
-    h("span", { class: "emoji", style: "font-size:22px" }, e.emoji),
-    h("div", { class: "grow" }, h("div", { class: "bold" }, e.name), h("div", { class: "meta" }, meta), fill != null ? bar(fill, "blue") : null),
-    h("div", { class: "amt num" + (n.balance < 0 ? " " : "") }, money(n.balance, { cents: false })));
-}
-
 async function startMonth(ym, fromYm) {
   const src = fromYm ? S.months.get(fromYm) : null;
   const fromAlloc = fromYm ? await api.allocations(S.hh, fromYm) : [];
   const amounts = new Map(fromAlloc.map((a) => [a.envelope_id, Number(a.amount)]));
   await api.upsertMonth({ household_id: S.hh, month: ym, income: src?.income || [] });
-  await api.setAllocs(active().map((e) => ({ household_id: S.hh, month: ym, envelope_id: e.id, amount: amounts.has(e.id) ? amounts.get(e.id) : Number(e.default_amount || 0) })));
+  const mNum = Number(ym.slice(5));
+  const amountFor = (e) => {
+    if (e.kind === "bill" && e.due_months && e.due_months.length) return e.due_months.includes(mNum) ? Number(e.default_amount || 0) : 0;
+    return amounts.has(e.id) ? amounts.get(e.id) : Number(e.default_amount || 0);
+  };
+  await api.setAllocs(active().map((e) => ({ household_id: S.hh, month: ym, envelope_id: e.id, amount: amountFor(e) })));
   toast(`${monthOnly(ym)} is ready`);
   await reload();
 }
@@ -597,17 +619,18 @@ function viewEnvelope(id) {
     ));
   } else {
     const b = billInfo(e);
+    const isGoal = e.kind === "goal";
     main.append(h("div", { class: "card" },
-      h("div", { class: "hero" }, h("div", { class: "label" }, b.state === "paid" ? "Paid" : "Still to pay"),
+      h("div", { class: "hero" }, h("div", { class: "label" }, b.state === "paid" ? (isGoal ? "Moved" : "Paid") : (isGoal ? "Still to move" : "Still to pay")),
         h("div", { class: "value num " + (b.state === "paid" ? "good" : "") }, b.state === "paid" ? "✓" : money(b.left))),
       h("p", { class: "small muted", style: "text-align:center" }, `${money(b.planned)} planned${b.due ? " · due " + niceDate(b.due) : " · any time this month"}`),
-      b.state !== "paid" ? h("button", { class: "btn primary block", onclick: () => markBillPaid(e) }, `Mark ${money(b.left)} paid`) : null,
+      b.state !== "paid" && b.planned > 0 ? h("button", { class: "btn primary block", onclick: () => markBillPaid(e) }, `Mark ${money(b.left)} ${isGoal ? "moved" : "paid"}`) : null,
     ));
   }
   if (e.note) main.append(h("p", { class: "small muted", style: "margin:4px 6px" }, e.note));
   main.append(h("div", { class: "row", style: "gap:8px;margin:12px 0" },
-    h("button", { class: "btn grow", onclick: () => openAdd(id) }, e.kind === "bill" ? "Log a payment" : "Log spending"),
-    h("button", { class: "btn grow", onclick: () => openMove(e) }, "Move money"),
+    e.kind !== "goal" ? h("button", { class: "btn grow", onclick: () => openAdd(id) }, e.kind === "bill" ? "Log a payment" : "Log spending") : null,
+    e.kind === "spend" ? h("button", { class: "btn grow", onclick: () => openMove(e) }, "Move money") : null,
     h("button", { class: "btn", onclick: () => openAmount(e) }, "✎")));
   main.append(h("div", { class: "section-title" }, `${monthOnly(S.month)} activity`));
   main.append(txs.length ? h("div", { class: "list" }, txs.map(txRow)) : h("p", { class: "muted", style: "margin:6px" }, "Nothing logged yet."));
@@ -672,52 +695,50 @@ function viewBills() {
   return out;
 }
 function billRow(e, b) {
-  const pill = b.state === "paid" ? h("span", { class: "pill green" }, "Paid")
+  const isGoal = e.kind === "goal";
+  const pill = b.state === "paid" ? h("span", { class: "pill green" }, isGoal ? "Moved" : "Paid")
     : b.state === "late" ? h("span", { class: "pill red" }, "Late")
-    : b.due ? h("span", { class: "pill " + (b.state === "soon" ? "amber" : "gray") }, niceDate(b.due)) : h("span", { class: "pill gray" }, "Any day");
+    : b.due ? h("span", { class: "pill " + (b.state === "soon" ? "amber" : "gray") }, niceDate(b.due)) : h("span", { class: "pill gray" }, isGoal ? "This month" : "Any day");
   return h("div", { class: "item" },
     h("span", { class: "emoji", style: "font-size:22px" }, e.emoji),
     h("button", { class: "grow", style: "border:0;background:none;text-align:left;padding:0", onclick: () => go("env/" + e.id) },
       h("div", { class: "bold" }, e.name),
       h("div", { class: "meta" }, b.state === "paid" ? money(b.planned) : b.paid > 0 ? `${money(b.left)} left of ${money(b.planned)}` : money(b.planned), " ", pill)),
-    b.state !== "paid" && hasPlan(S.month) ? h("button", { class: "btn small", onclick: () => markBillPaid(e) }, "Paid") : null);
+    b.state !== "paid" && hasPlan(S.month) ? h("button", { class: "btn small", onclick: () => markBillPaid(e) }, isGoal ? "Moved" : "Paid") : null);
 }
 async function markBillPaid(e) {
   const b = billInfo(e);
   if (b.left <= 0) return;
   const today = todayISO();
   const date = ymOf(today) === S.month ? today : (b.due || `${S.month}-01`);
-  const t = await api.addTx({ household_id: S.hh, envelope_id: e.id, amount: b.left, occurred_on: date, note: "Paid" });
-  toast(`${e.name} marked paid`, async () => { await api.deleteTx(t.id); reload(); });
+  const t = await api.addTx({ household_id: S.hh, envelope_id: e.id, amount: b.left, occurred_on: date, note: e.kind === "goal" ? "Moved" : "Paid" });
+  toast(`${e.name} marked ${e.kind === "goal" ? "moved" : "paid"}`, async () => { await api.deleteTx(t.id); reload(); });
   S.keepScroll = true;
   await reload();
 }
 
 /* ---------- Goals ---------- */
-function leftoverForGoal() {
-  const ym = ymOf(todayISO());
-  const use = hasPlan(ym) ? ym : [...S.months.keys()].filter((k) => k > ym).sort()[0];
-  if (!use) return { ym: null, amount: 0 };
-  const allocMap = use === S.month ? S.alloc : use === S.planMonth ? S.planAlloc : null;
-  return { ym: use, amount: allocMap ? planTotals(use, allocMap).left : null };
-}
 function viewGoals() {
-  const out = [header("Goals", "Debt and savings")];
+  const out = [header("Goals", "The bigger things")];
   const main = h("main", {});
   out.push(main);
   for (const g of S.goals) main.append(goalCard(g));
-  main.append(h("p", { class: "small muted", style: "margin:14px 6px" }, "Update balances during the monthly plan, from the bank and loan sites. Projections are simple estimates at this month's pace."));
+  main.append(h("p", { class: "small muted", style: "margin:14px 6px" },
+    "Plan how much goes to each goal in the monthly plan. Some months it's more, some months less. Tap Moved once the money is moved, and it's added here. Use Update now and then to match the bank or loan site."));
   return out;
 }
 function goalCard(g) {
-  const start = Number(g.start_value), cur = Number(g.current_value), target = Number(g.target_value);
+  const start = Number(g.start_value), cur = goalCurrent(g), target = Number(g.target_value);
+  const env = S.envelopes.find((e) => e.goal_id === g.id);
+  const ym = ymOf(todayISO());
+  const planned = env && hasPlan(ym) ? (S.month === ym ? S.alloc.get(env.id) || 0 : 0) : 0;
+  const moved = env && S.month === ym ? S.spent.get(env.id) || 0 : 0;
   let frac = 0, big = "", line = "", proj = "";
   if (g.kind === "debt") {
     frac = start > target ? (start - cur) / (start - target) : 1;
     big = money(cur, { cents: false });
     line = `left · ${Math.round(frac * 100)}% paid off`;
-    if (g.monthly) proj = `${money(g.monthly)} a month`;
-    if (g.target_date) proj += `${proj ? " · " : ""}last payment about ${monthName(ymOf(g.target_date), false)}`;
+    if (g.target_date) proj = `Last regular payment about ${monthName(ymOf(g.target_date), false)}. Extra payments bring it sooner.`;
   } else if (g.kind === "number") {
     frac = target > start ? (cur - start) / (target - start) : 1;
     big = String(Math.round(cur));
@@ -726,16 +747,8 @@ function goalCard(g) {
     frac = target ? cur / target : 0;
     big = money(cur, { cents: false });
     line = `of ${money(target, { cents: false })} · ${Math.round(frac * 100)}%`;
-    let monthly = g.monthly ? Number(g.monthly) : null;
-    if (g.link_leftover) {
-      const lo = leftoverForGoal();
-      if (lo.amount != null && lo.ym) { monthly = lo.amount; proj = `${monthOnly(lo.ym)} plan adds ${money(lo.amount, { cents: false })}`; }
-    }
-    if (monthly && monthly > 0 && cur < target) {
-      const months = Math.ceil((target - cur) / monthly);
-      proj += `${proj ? " · " : ""}at that pace: ${monthName(ymAdd(ymOf(todayISO()), months), false)}`;
-    }
   }
+  const left = round2(planned - moved);
   return h("div", { class: "card" },
     h("div", { class: "row between" },
       h("div", { class: "row" }, h("span", { class: "emoji", style: "font-size:24px" }, g.emoji), h("div", { class: "bold", style: "font-size:17px" }, g.name)),
@@ -744,9 +757,11 @@ function goalCard(g) {
       h("div", { class: "num", style: "font-size:30px;font-weight:800;letter-spacing:-0.02em" }, big),
       h("div", { class: "small muted" }, line)),
     bar(frac, g.kind === "debt" ? "" : "blue"),
+    env && (planned > 0 || moved > 0) ? h("div", { class: "row between", style: "margin-top:10px" },
+      h("div", { class: "small" }, h("b", {}, monthOnly(ym)), left > 0.004 ? `: ${money(left)} to move${moved > 0 ? ` (${money(moved)} moved)` : ""}` : `: ${money(moved)} moved ✓`),
+      left > 0.004 ? h("button", { class: "btn small primary", onclick: async () => { const prev = S.month; S.month = ym; await markBillPaid(env); S.month = prev; } }, "Moved") : null) : null,
     proj ? h("div", { class: "small muted", style: "margin-top:8px" }, proj) : null,
-    g.note ? h("div", { class: "tiny muted", style: "margin-top:6px" }, g.note) : null,
-    h("div", { class: "tiny muted", style: "margin-top:6px" }, `Updated ${niceDate(g.updated_at.slice(0, 10), false)}`));
+    g.note ? h("div", { class: "tiny muted", style: "margin-top:6px" }, g.note) : null);
 }
 
 /* ---------- Plan ---------- */
@@ -766,9 +781,20 @@ function viewPlan() {
   const t = planTotals(ym, S.planAlloc);
   main.append(h("div", { class: "card" },
     h("div", { class: "hero" },
-      h("div", { class: "label" }, t.left >= 0 ? "Left over for the house fund" : "Planned more than income"),
-      h("div", { class: "value num " + (t.left >= 0 ? "good" : "bad") }, money(Math.abs(t.left)))),
-    h("div", { class: "row between small muted" }, h("span", {}, `Income ${money(t.income)}`), h("span", {}, `Planned ${money(t.planned)}`))));
+      h("div", { class: "label" }, t.left >= 0 ? "Left to assign" : "Planned more than income"),
+      h("div", { class: "value num " + (t.left > 0.004 ? "good" : t.left < -0.004 ? "bad" : "") }, money(Math.abs(t.left)))),
+    h("div", { class: "row between small muted" }, h("span", {}, `Income ${money(t.income)}`), h("span", {}, `Planned ${money(t.planned)}`)),
+    t.left > 0.004 && houseEnv() ? h("button", { class: "btn primary block", style: "margin-top:12px", onclick: async () => {
+      const e = houseEnv();
+      const v = round2((S.planAlloc.get(e.id) || 0) + t.left);
+      await api.setAlloc(S.hh, ym, e.id, v);
+      S.planAlloc.set(e.id, v);
+      if (ym === S.month) S.alloc.set(e.id, v);
+      toast(`${money(t.left)} added to the house fund`);
+      S.keepScroll = true;
+      render();
+    } }, `Put ${money(t.left)} toward the house fund`) : null,
+    t.left <= 0.004 && t.left >= -0.004 ? h("p", { class: "small muted", style: "text-align:center;margin:8px 0 0" }, "Every dollar has a job ✓") : null));
 
   // income
   const income = [...(m.income || [])];
@@ -786,8 +812,8 @@ function viewPlan() {
   const allocRow = (e) => h("div", { class: "item" },
     h("span", { class: "emoji", style: "font-size:20px" }, e.emoji),
     h("div", { class: "grow" }, h("div", { class: "bold", style: "font-size:15px" }, e.name),
-      e.kind === "bill" ? h("div", { class: "meta" }, e.due_day ? `due on the ${ordinal(e.due_day)}` : "any time") :
-      e.target ? h("div", { class: "meta" }, `goal ${money(e.target)} by ${niceDate(e.target_date, false)}`) : null),
+      e.kind === "bill" ? h("div", { class: "meta" }, [e.due_day ? `due on the ${ordinal(e.due_day)}` : "any time", dueMonthsText(e)].filter(Boolean).join(" · ")) :
+      e.kind === "goal" ? h("div", { class: "meta" }, goalLine(e)) : null),
     h("input", { class: "plan-in num", inputmode: "decimal", value: fmtIn(S.planAlloc.get(e.id)), "aria-label": `${e.name} amount`,
       onchange: async (ev) => {
         const v = parseMoney(ev.target.value);
@@ -799,13 +825,20 @@ function viewPlan() {
         scheduleRender();
       } }));
   const sectionTotal = (list) => money(list.reduce((n, e) => n + (S.planAlloc.get(e.id) || 0), 0));
-  for (const [label, list] of [["Bills", bills()], ["Everyday", bySection("Everyday")], ["Fun & personal", bySection("Fun & personal")], ["Saving up", bySection("Saving up")]]) {
+  for (const [label, list] of [["Bills", bills()], ["Everyday", bySection("Everyday")], ["Fun & personal", bySection("Fun & personal")], ["Goals", goalEnvs()]]) {
     if (!list.length) continue;
     main.append(h("div", { class: "section-title" }, label, h("span", { class: "tiny num" }, sectionTotal(list))), h("div", { class: "list" }, list.map(allocRow)));
   }
   main.append(h("button", { class: "btn block", style: "margin-top:16px", onclick: () => go("envelopes") }, "Add, rename or remove envelopes"));
   main.append(h("button", { class: "btn block", style: "margin-top:10px", onclick: () => go("goals") }, "Update goal balances"));
   return out;
+}
+const houseEnv = () => goalEnvs().find((e) => S.goals.find((g) => g.id === e.goal_id && g.kind === "save")) || goalEnvs()[0];
+function goalLine(e) {
+  const g = S.goals.find((x) => x.id === e.goal_id);
+  if (!g) return "";
+  const cur = goalCurrent(g);
+  return g.kind === "debt" ? `${g.name}: ${money(cur, { cents: false })} left` : `${g.name}: ${money(cur, { cents: false })} of ${money(g.target_value, { cents: false })}`;
 }
 const fmtIn = (v) => { const n = Number(v || 0); return n % 1 ? n.toFixed(2) : String(n); };
 const ordinal = (n) => n + (n % 10 === 1 && n !== 11 ? "st" : n % 10 === 2 && n !== 12 ? "nd" : n % 10 === 3 && n !== 13 ? "rd" : "th");
@@ -816,12 +849,12 @@ function viewEditEnvelopes() {
   const main = h("main", {});
   out.push(main);
   main.append(h("button", { class: "btn primary block", style: "margin:8px 0", onclick: () => openEnvelopeEditor(null) }, "+ New envelope"));
-  for (const sec of ["Everyday", "Fun & personal", "Saving up", "Bills"]) {
-    const list = S.envelopes.filter((e) => e.section === sec && !e.archived);
+  for (const sec of ["Everyday", "Fun & personal", "Bills"]) {
+    const list = S.envelopes.filter((e) => e.section === sec && !e.archived && e.kind !== "goal");
     if (!list.length) continue;
     main.append(h("div", { class: "section-title" }, sec), h("div", { class: "list" }, list.map((e) =>
       h("button", { class: "item", onclick: () => openEnvelopeEditor(e) }, h("span", { class: "emoji", style: "font-size:20px" }, e.emoji),
-        h("div", { class: "grow" }, h("div", { class: "bold" }, e.name), h("div", { class: "meta" }, `Usual amount ${money(e.default_amount)}${e.due_day ? " · due " + ordinal(e.due_day) : ""}`)),
+        h("div", { class: "grow" }, h("div", { class: "bold" }, e.name), h("div", { class: "meta" }, [`Usual amount ${money(e.default_amount)}`, e.due_day ? "due " + ordinal(e.due_day) : "", dueMonthsText(e)].filter(Boolean).join(" · "))),
         h("span", { class: "muted" }, "›")))));
   }
   const archived = S.envelopes.filter((e) => e.archived);
@@ -1010,11 +1043,39 @@ function openSheet(build) {
   closeSheet();
   S.sheetOpen = true;
   const scrim = h("div", { class: "scrim", onclick: closeSheet });
-  const sheet = h("div", { class: "sheet", role: "dialog", "aria-modal": "true" }, h("div", { class: "grab" }));
+  const sheet = h("div", { class: "sheet", role: "dialog", "aria-modal": "true" },
+    h("div", { class: "grab" }),
+    h("button", { class: "sheet-x", "aria-label": "Close", onclick: closeSheet }, "✕"));
   const after = build(sheet);
   document.body.append(scrim, sheet);
+  enableSwipeDown(sheet);
   if (typeof after === "function") after();
   return sheet;
+}
+// Pull the sheet down to close it (only when it's scrolled to the top, so normal scrolling still works).
+function enableSwipeDown(sheet) {
+  let startY = null, dy = 0, dragging = false;
+  sheet.addEventListener("touchstart", (ev) => {
+    if (sheet.scrollTop > 0 || ev.target.closest("input, textarea, select")) { startY = null; return; }
+    startY = ev.touches[0].clientY; dy = 0; dragging = false;
+  }, { passive: true });
+  sheet.addEventListener("touchmove", (ev) => {
+    if (startY == null) return;
+    dy = ev.touches[0].clientY - startY;
+    if (dy > 8 && sheet.scrollTop <= 0) {
+      dragging = true;
+      ev.preventDefault();
+      sheet.style.transition = "none";
+      sheet.style.transform = `translateY(${dy}px)`;
+    }
+  }, { passive: false });
+  sheet.addEventListener("touchend", () => {
+    if (!dragging) { startY = null; return; }
+    sheet.style.transition = "transform 0.18s ease";
+    if (dy > 90) { sheet.style.transform = "translateY(100%)"; setTimeout(closeSheet, 160); }
+    else sheet.style.transform = "";
+    startY = null; dragging = false;
+  });
 }
 function closeSheet() {
   document.querySelectorAll(".scrim, .sheet").forEach((n) => n.remove());
@@ -1024,7 +1085,7 @@ function closeSheet() {
 function recentEnvelopeIds() {
   const counts = new Map();
   for (const t of S.txs) if (t.created_by === S.uid) counts.set(t.envelope_id, (counts.get(t.envelope_id) || 0) + 1);
-  return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id).filter((id) => S.envById.get(id) && !S.envById.get(id).archived).slice(0, 4);
+  return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id).filter((id) => S.envById.get(id) && !S.envById.get(id).archived && S.envById.get(id).kind === "spend").slice(0, 4);
 }
 
 function openAdd(presetEnv = null) {
@@ -1060,7 +1121,7 @@ function openAdd(presetEnv = null) {
     const drawChips = () => {
       const recent = recentEnvelopeIds();
       const chip = (e) => {
-        const n = e.kind === "save" ? envNumbers(e).balance : e.kind === "bill" ? billInfo(e).left : envNumbers(e).left;
+        const n = e.kind === "bill" ? billInfo(e).left : envNumbers(e).left;
         return h("button", { class: "chip" + (envId === e.id ? " on" : ""), onclick: () => { envId = e.id; drawChips(); updatePreview(); } },
           e.emoji, " ", e.name, h("span", { class: "tiny" }, money(n, { cents: false })));
       };
@@ -1069,10 +1130,9 @@ function openAdd(presetEnv = null) {
         ...(block("Recent", recent.map((id) => S.envById.get(id))) || []),
         ...(block("Everyday", bySection("Everyday").filter((e) => !recent.includes(e.id))) || []),
         ...(block("Fun & personal", bySection("Fun & personal").filter((e) => !recent.includes(e.id))) || []),
-        ...(showMore || (envId && ["save", "bill"].includes(S.envById.get(envId)?.kind) && !recent.includes(envId))
-          ? [...(block("Saving up", bySection("Saving up").filter((e) => !recent.includes(e.id))) || []),
-             ...(block("Bills", bills().filter((e) => !recent.includes(e.id) && (billInfo(e).state !== "paid" || e.id === envId))) || [])]
-          : [h("button", { class: "link", style: "margin-top:8px", onclick: () => { showMore = true; drawChips(); } }, "More envelopes (saving up, bills) ▾")]),
+        ...(showMore || (envId && S.envById.get(envId)?.kind === "bill" && !recent.includes(envId))
+          ? (block("Bills", bills().filter((e) => !recent.includes(e.id) && billInfo(e).planned > 0 && (billInfo(e).state !== "paid" || e.id === envId))) || [])
+          : [h("button", { class: "link", style: "margin-top:8px", onclick: () => { showMore = true; drawChips(); } }, "Paying a bill? Show bills ▾")]),
       );
     };
     const drawDate = () => {
@@ -1147,7 +1207,7 @@ function openMove(target) {
   openSheet((sheet) => {
     const amount = h("input", { class: "text num", inputmode: "decimal", placeholder: "0" });
     const from = h("select", { class: "text" }, h("option", { value: "" }, "Choose an envelope…"),
-      active().filter((e) => e.id !== target.id && e.kind !== "bill").map((e) => {
+      active().filter((e) => e.id !== target.id && e.kind === "spend").map((e) => {
         const n = e.kind === "save" ? envNumbers(e).balance : envNumbers(e).left;
         return h("option", { value: e.id }, `${e.emoji} ${e.name} (${money(n, { cents: false })})`);
       }));
@@ -1191,18 +1251,16 @@ function openAmount(e) {
 
 function openGoal(g) {
   openSheet((sheet) => {
-    const cur = h("input", { class: "text num", inputmode: "decimal", value: String(Number(g.current_value)) });
-    const monthly = h("input", { class: "text num", inputmode: "decimal", value: g.monthly == null ? "" : String(Number(g.monthly)) });
+    const cur = h("input", { class: "text num", inputmode: "decimal", value: fmtIn(goalCurrent(g)) });
     sheet.append(h("h2", {}, `${g.emoji} ${g.name}`),
-      h("label", { class: "field" }, h("span", {}, g.kind === "debt" ? "Balance left today" : g.kind === "number" ? "Score today" : "Saved so far"), cur),
-      g.kind !== "number" && !g.link_leftover ? h("label", { class: "field" }, h("span", {}, "Monthly amount"), monthly) : null,
-      g.link_leftover ? h("p", { class: "small muted" }, "The monthly amount comes from what's left over in the plan.") : null,
+      h("label", { class: "field" }, h("span", {}, g.kind === "debt" ? "Balance left today" : g.kind === "number" ? "Today" : "In the account today"), cur),
+      h("p", { class: "small muted" }, g.kind === "debt"
+        ? "Check the loan site. Extra payments you mark as moved come off this automatically."
+        : "Check the savings account. Transfers you mark as moved get added automatically."),
       h("button", { class: "btn primary block", onclick: async () => {
         const v = parseMoney(cur.value);
         if (v == null) return;
-        const patch = { current_value: v };
-        if (g.kind !== "number" && !g.link_leftover) patch.monthly = parseMoney(monthly.value);
-        await api.updateGoal(g.id, patch);
+        await api.updateGoal(g.id, { current_value: v, baseline_at: new Date().toISOString() });
         closeSheet(); toast("Updated"); reload();
       } }, "Save"));
   });
@@ -1234,16 +1292,22 @@ function openEnvelopeEditor(e) {
     const name = h("input", { class: "text", value: e.name, placeholder: "e.g. Birthdays" });
     const emoji = h("input", { class: "text", value: e.emoji, style: "width:70px;text-align:center;font-size:22px" });
     const type = h("select", { class: "text" },
-      [["Everyday|spend", "Everyday spending"], ["Fun & personal|spend", "Fun & personal"], ["Saving up|save", "Saving up (carries over)"], ["Bills|bill", "Bill"]]
+      [["Everyday|spend", "Everyday spending"], ["Fun & personal|spend", "Fun & personal"], ["Bills|bill", "Bill (fixed amount)"]]
         .map(([v, l]) => h("option", { value: v, selected: v === `${e.section}|${e.kind}` }, l)));
-    const amount = h("input", { class: "text num", inputmode: "decimal", value: String(e.default_amount || 0) });
+    const amount = h("input", { class: "text num", inputmode: "decimal", value: fmtIn(e.default_amount) });
     const due = h("input", { class: "text num", inputmode: "numeric", value: e.due_day ? String(e.due_day) : "", placeholder: "day of month (optional)" });
     const note = h("input", { class: "text", value: e.note || "" });
+    const months = new Set(e.due_months || []);
+    const monthBox = h("div", { class: "chips" });
+    const drawMonths = () => monthBox.replaceChildren(MONTH_LETTERS.map((label, i) =>
+      h("button", { class: "chip" + (months.has(i + 1) ? " on" : ""), style: "padding:6px 10px", onclick: () => { months.has(i + 1) ? months.delete(i + 1) : months.add(i + 1); drawMonths(); } }, label)));
+    drawMonths();
     sheet.append(h("h2", {}, isNew ? "New envelope" : "Edit envelope"),
       h("div", { class: "row", style: "gap:10px" }, h("label", { class: "field" }, h("span", {}, "Icon"), emoji), h("label", { class: "field grow" }, h("span", {}, "Name"), name)),
       h("label", { class: "field" }, h("span", {}, "Type"), type),
       h("label", { class: "field" }, h("span", {}, "Usual monthly amount"), amount),
       h("label", { class: "field" }, h("span", {}, "Due day (bills)"), due),
+      h("div", { class: "field" }, h("span", { class: "small muted bold" }, "Only in these months (bills like insurance). Leave empty for every month."), h("div", { style: "margin-top:6px" }, monthBox)),
       h("label", { class: "field" }, h("span", {}, "Note"), note),
       h("div", { class: "row", style: "gap:10px;margin-top:6px" },
         !isNew ? h("button", { class: "btn danger grow", onclick: async () => { await api.updateEnvelope(e.id, { archived: true }); closeSheet(); toast("Removed"); reload(); } }, "Remove") : null,
@@ -1251,7 +1315,8 @@ function openEnvelopeEditor(e) {
           if (!name.value.trim()) return;
           const [section, kind] = type.value.split("|");
           const dd = parseInt(due.value, 10);
-          const row = { name: name.value.trim(), emoji: emoji.value.trim() || "✉️", section, kind, default_amount: parseMoney(amount.value) ?? 0, due_day: dd >= 1 && dd <= 31 ? dd : null, note: note.value.trim() || null };
+          const row = { name: name.value.trim(), emoji: emoji.value.trim() || "✉️", section, kind, default_amount: parseMoney(amount.value) ?? 0, due_day: dd >= 1 && dd <= 31 ? dd : null,
+            due_months: kind === "bill" && months.size ? [...months].sort((a, b) => a - b) : null, note: note.value.trim() || null };
           if (isNew) {
             const maxSort = Math.max(0, ...S.envelopes.filter((x) => x.section === section).map((x) => x.sort));
             const created = await api.addEnvelope({ household_id: S.hh, sort: maxSort + 1, ...row });
