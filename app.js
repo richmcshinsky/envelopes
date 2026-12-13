@@ -27,6 +27,13 @@ function h(tag, attrs, ...kids) {
   }
   return el;
 }
+/* append/replaceChildren that skip null and false, like h() does */
+for (const proto of [Element.prototype, DocumentFragment.prototype]) {
+  for (const name of ["append", "replaceChildren"]) {
+    const orig = proto[name];
+    proto[name] = function (...nodes) { return orig.apply(this, nodes.flat(Infinity).filter((n) => n != null && n !== false)); };
+  }
+}
 const $ = (sel) => document.querySelector(sel);
 const pad = (n) => String(n).padStart(2, "0");
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
