@@ -107,7 +107,22 @@ async function q(p) {
 
 const realApi = {
   async session() { return (await sb.auth.getSession()).data.session; },
-  onAuth(cb) { sb.auth.onAuthStateChange((_e, s) => cb(s)); },
+  onAuth(cb) { sb.auth.onAuthStateChange((e, s) => cb(s, e)); },
+  async sendReset(email) {
+    const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+    if (error) throw error;
+  },
+  async setPassword(password) {
+    const { error } = await sb.auth.updateUser({ password });
+    if (error) throw error;
+  },
+  async everything(hh) {
+    const [transactions, allocations] = await Promise.all([
+      q(sb.from("transactions").select("*").eq("household_id", hh).order("occurred_on").limit(20000)),
+      q(sb.from("allocations").select("*").eq("household_id", hh).order("month").limit(20000)),
+    ]);
+    return { transactions, allocations };
+  },
   async signUp(email, password, name) {
     const { data, error } = await sb.auth.signUp({ email, password, options: { data: { name } } });
     if (error) throw error;
@@ -198,7 +213,8 @@ function makeDemoApi(seed) {
   return {
     async session() { return { user: { id: uid, user_metadata: { name: "Demo" } }, access_token: "demo" }; },
     onAuth() {},
-    async signUp() {}, async signIn() {}, async signOut() {},
+    async signUp() {}, async signIn() {}, async signOut() {}, async sendReset() {}, async setPassword() {},
+    async everything() { return { transactions: db.transactions, allocations: db.allocations }; },
     async membership() { return [{ household_id: db.household.id, display_name: "Demo" }]; },
     async join() { return db.household.id; },
     async core() {
@@ -417,6 +433,7 @@ document.addEventListener("focusout", () => setTimeout(() => { if (renderPending
 function render() {
   const app = $("#app");
   const r = route();
+  if (S.recovery) return app.replaceChildren(viewNewPassword());
   if (!S.session) return app.replaceChildren(viewAuth());
   if (!S.hh) return app.replaceChildren(viewJoin());
   if (S.loading) return app.replaceChildren(h("div", { class: "spinner" }, "Loading…"));
@@ -429,6 +446,7 @@ function render() {
   else if (name === "settings") view = viewSettings();
   else if (name === "env" && arg) view = viewEnvelope(arg);
   else if (name === "envelopes") view = viewEditEnvelopes();
+  else if (name === "activity") view = viewActivity();
   else view = viewHome();
   const y = window.scrollY;
   app.replaceChildren(...view, navBar(name));
@@ -531,7 +549,58 @@ function viewHome() {
     main.append(fold("goals", "🎯 Goal transfers", toMove > 0.004 ? `${money(toMove)} still to move this month` : "All moved this month ✓",
       () => h("div", { class: "list" }, gl.map((e) => billRow(e, billInfo(e))))));
   }
+  main.append(h("button", { class: "fold fold-head", style: "width:100%", onclick: () => go("activity") },
+    h("div", { class: "grow" }, h("div", { class: "bold" }, "🧾 All activity"), h("div", { class: "small muted" }, `${S.txs.length} entries in ${monthOnly(ym)}`)),
+    h("span", { class: "caret" }, "›")));
   return out;
+}
+
+/* ---------- All activity ---------- */
+function viewActivity() {
+  const out = [header("All activity", monthName(S.month), { back: true, right: monthSwitcher(() => S.month, setMonth) })];
+  const main = h("main", {});
+  out.push(main);
+  const listBox = h("div", {});
+  let filter = "all";
+  const search = h("input", { class: "text", type: "search", placeholder: "Search store, note or amount", value: S.activityQuery || "" });
+  const seg = h("div", { class: "seg", style: "margin:10px 0" });
+  const draw = () => {
+    const qy = search.value.trim().toLowerCase();
+    S.activityQuery = search.value;
+    const rows = S.txs.filter((t) => {
+      const e = S.envById.get(t.envelope_id);
+      if (!e) return false;
+      if (filter === "spend" && e.kind !== "spend") return false;
+      if (filter === "bills" && e.kind === "spend") return false;
+      if (!qy) return true;
+      return `${t.note || ""} ${e.name} ${Number(t.amount).toFixed(2)}`.toLowerCase().includes(qy);
+    });
+    const total = rows.reduce((n, t) => n + Number(t.amount), 0);
+    const byDay = new Map();
+    for (const t of rows) { if (!byDay.has(t.occurred_on)) byDay.set(t.occurred_on, []); byDay.get(t.occurred_on).push(t); }
+    seg.replaceChildren([["all", "Everything"], ["spend", "Spending"], ["bills", "Bills & goals"]].map(([k, label]) =>
+      h("button", { class: filter === k ? "on" : "", onclick: () => { filter = k; draw(); } }, label)));
+    listBox.replaceChildren(
+      h("div", { class: "row between small muted", style: "margin:4px 6px" }, h("span", {}, `${rows.length} entries`), h("span", { class: "num" }, money(total, { cents: true }))),
+      rows.length ? [...byDay.entries()].map(([day, list]) => [
+        h("div", { class: "section-title" }, niceDate(day), h("span", { class: "tiny num" }, money(list.reduce((n, t) => n + Number(t.amount), 0), { cents: true }))),
+        h("div", { class: "list" }, list.map(activityRow)),
+      ]) : h("p", { class: "muted", style: "margin:10px 6px" }, "Nothing matches."));
+  };
+  search.addEventListener("input", draw);
+  draw();
+  main.append(search, seg, listBox);
+  return out;
+}
+function activityRow(t) {
+  const e = S.envById.get(t.envelope_id);
+  const who = memberName(t.created_by);
+  return h("button", { class: "item", onclick: () => openEditTx(t) },
+    h("span", { class: "emoji", style: "font-size:20px" }, e.emoji),
+    h("div", { class: "grow" },
+      h("div", { class: "bold" }, t.note || e.name),
+      h("div", { class: "meta" }, [e.name, who].filter(Boolean).join(" · "))),
+    h("div", { class: "amt num", style: Number(t.amount) < 0 ? "color:var(--green)" : "" }, Number(t.amount) < 0 ? "+" + money(-t.amount) : money(t.amount, { cents: true })));
 }
 
 function fold(key, title, sub, body) {
@@ -843,6 +912,19 @@ function viewPlan() {
         S.keepScroll = true;
         scheduleRender();
       } }));
+  const tithe = bills().find((e) => /tith/i.test(e.name));
+  const pay = (m.income || []).filter((x) => !/rent/i.test(x.name || "")).reduce((n, x) => n + Number(x.amount || 0), 0);
+  const titheShould = round2(pay * 0.1 + 215);
+  const titheHint = tithe && pay > 0 && Math.abs((S.planAlloc.get(tithe.id) || 0) - titheShould) > 0.5
+    ? h("button", { class: "banner", style: "margin:8px 0", onclick: async () => {
+        await api.setAlloc(S.hh, ym, tithe.id, titheShould);
+        S.planAlloc.set(tithe.id, titheShould);
+        if (ym === S.month) S.alloc.set(tithe.id, titheShould);
+        toast(`Tithing set to ${money(titheShould)}`);
+        S.keepScroll = true; render();
+      } }, h("span", { class: "big" }, "🙏"), h("div", { class: "grow small" }, h("b", {}, `Tithing: 10% of ${money(pay)} pay + $215 is ${money(titheShould)}. `), `It's set to ${money(S.planAlloc.get(tithe.id) || 0)}. Tap to update.`))
+    : null;
+  if (titheHint) main.append(titheHint);
   const sectionTotal = (list) => money(list.reduce((n, e) => n + (S.planAlloc.get(e.id) || 0), 0));
   for (const [label, list] of [["Bills", bills()], ["Everyday", bySection("Everyday")], ["Fun & personal", bySection("Fun & personal")], ["Goals", goalEnvs()]]) {
     if (!list.length) continue;
@@ -908,7 +990,7 @@ function viewCheckin() {
       ? h("div", { class: "small" }, watch.map(([e, n]) => h("div", {}, `${e.emoji} ${e.name}: `, h("b", { style: `color:var(--${n.status === "over" ? "red" : "amber"})` }, n.status === "over" ? `${money(-n.left)} over` : `${money(n.left)} left, ahead of pace`))))
       : h("div", { class: "small muted" }, "Everything is on pace. Nice.")),
     step("missed", 2, "Anything we forgot to log?", h("div", { class: "small muted" }, "Open the bank and credit card apps and look at this week's purchases. Add anything missing — no blame, this is the step that catches it.",
-      h("div", {}, h("button", { class: "link", onclick: () => openAdd() }, "+ Log something")))),
+      h("div", { class: "row", style: "gap:18px" }, h("button", { class: "link", onclick: () => go("activity") }, "See all activity"), h("button", { class: "link", onclick: () => openAdd() }, "+ Log something")))),
     step("bills", 3, "Bills in the next 7 days", (week.length || rems.length)
       ? h("div", { class: "small" }, week.map(([e, b]) => h("div", {}, `${e.emoji} ${e.name} ${money(b.left)} · `, b.state === "late" ? h("b", { style: "color:var(--red)" }, "late") : niceDate(b.due))), rems.map((r) => h("div", {}, `📌 ${r.title} · ${niceDate(r.due_on)}`)))
       : h("div", { class: "small muted" }, "Nothing due.")),
@@ -985,13 +1067,15 @@ function viewSettings() {
   main.append(h("div", { class: "section-title" }, "More"), h("div", { class: "list" },
     h("button", { class: "item", onclick: () => go("checkin") }, h("span", {}, "☕"), h("div", { class: "grow" }, "Weekly check-in"), h("span", { class: "muted" }, "›")),
     h("button", { class: "item", onclick: () => go("envelopes") }, h("span", {}, "✉️"), h("div", { class: "grow" }, "Edit envelopes"), h("span", { class: "muted" }, "›")),
+    h("button", { class: "item", onclick: () => go("activity") }, h("span", {}, "🧾"), h("div", { class: "grow" }, "All activity"), h("span", { class: "muted" }, "›")),
+    h("button", { class: "item", onclick: exportBackup }, h("span", {}, "💾"), h("div", { class: "grow" }, h("div", {}, "Export a backup"), h("div", { class: "small muted" }, "A spreadsheet file with every entry and every month's plan. Save one each month.")), h("span", { class: "muted" }, "›")),
     h("button", { class: "item", onclick: async () => { await api.signOut(); location.reload(); } }, h("span", {}, "🚪"), h("div", { class: "grow" }, "Sign out"))));
   return out;
 }
 
 /* ---------- Auth ---------- */
 function viewAuth() {
-  let mode = ls.get("authMode", "create");
+  let mode = ls.get("authMode", "signin");
   const wrap = h("div", { class: "auth" });
   const draw = () => {
     const err = h("div", { class: "err" });
@@ -1026,10 +1110,36 @@ function viewAuth() {
       h("label", { class: "field" }, h("span", {}, "Email"), email),
       h("label", { class: "field" }, h("span", {}, "Password"), pw),
       err, submit,
+      mode === "signin" ? h("button", { class: "link", style: "margin-top:12px", onclick: async () => {
+        err.textContent = "";
+        if (!email.value.trim()) { err.textContent = "Type your email above first."; return; }
+        try { await api.sendReset(email.value.trim()); err.style.color = "var(--green)"; err.textContent = "Check your email for a reset link. Open it, set a new password, then come back here and sign in."; }
+        catch (e) { err.textContent = e.message || String(e); }
+      } }, "Forgot password?") : null,
       isIOS() && !isStandalone() ? h("p", { class: "small", style: "margin-top:18px" }, "Tip: add this to your Home Screen first (··· → Share → Add to Home Screen) and sign in from the icon. The Home Screen app keeps its own sign-in.") : null,
     );
   };
   draw();
+  return wrap;
+}
+function viewNewPassword() {
+  const err = h("div", { class: "err" });
+  const pw = h("input", { class: "text", type: "password", autocomplete: "new-password" });
+  const btn = h("button", { class: "btn primary block", style: "margin-top:14px" }, "Save new password");
+  const wrap = h("div", { class: "auth" }, h("div", { class: "logo" }, "🔑"), h("h1", {}, "New password"),
+    h("p", {}, "Choose a new password for Envelopes."),
+    h("label", { class: "field" }, h("span", {}, "New password"), pw), err, btn);
+  btn.onclick = async () => {
+    err.textContent = "";
+    if (pw.value.length < 8) { err.textContent = "Use at least 8 characters."; return; }
+    btn.disabled = true;
+    try {
+      await api.setPassword(pw.value);
+      wrap.replaceChildren(h("div", { class: "logo" }, "✅"), h("h1", {}, "Password changed"),
+        h("p", {}, "Now open Envelopes from your Home Screen and sign in with the new password."),
+        h("button", { class: "btn block", onclick: () => { S.recovery = false; render(); } }, "Continue here"));
+    } catch (e) { err.textContent = e.message || String(e); btn.disabled = false; }
+  };
   return wrap;
 }
 function viewJoin() {
@@ -1348,6 +1458,32 @@ function openEnvelopeEditor(e) {
   });
 }
 
+/* ---------------- backup ---------------- */
+function csv(rows) {
+  const cell = (v) => { const t = v == null ? "" : String(v); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  return rows.map((r) => r.map(cell).join(",")).join("\r\n");
+}
+async function exportBackup() {
+  toast("Preparing the backup…");
+  const d = await api.everything(S.hh);
+  const name = (id) => S.envById.get(id)?.name || "";
+  const rows = [["Type", "Date or month", "Envelope", "Kind", "Amount", "Note", "Entered by"]];
+  for (const t of d.transactions) rows.push(["Entry", t.occurred_on, name(t.envelope_id), S.envById.get(t.envelope_id)?.kind || "", Number(t.amount).toFixed(2), t.note || "", memberName(t.created_by) || "import"]);
+  for (const a of d.allocations) rows.push(["Plan", a.month, name(a.envelope_id), S.envById.get(a.envelope_id)?.kind || "", Number(a.amount).toFixed(2), "", ""]);
+  for (const [month, m] of [...S.months.entries()].sort()) for (const line of m.income || []) rows.push(["Income", month, line.name || "", "income", Number(line.amount || 0).toFixed(2), line.note || "", ""]);
+  for (const g of S.goals) rows.push(["Goal", todayISO(), g.name, g.kind, goalCurrent(g).toFixed(2), `target ${g.target_value}`, ""]);
+  const file = new File(["\ufeff" + csv(rows)], `envelopes-backup-${todayISO()}.csv`, { type: "text/csv" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: "Envelopes backup" }); toast("Backup ready"); return; }
+    catch (e) { if (e && e.name === "AbortError") return; }
+  }
+  const url = URL.createObjectURL(file);
+  const a = h("a", { href: url, download: file.name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  toast(`Saved ${file.name}`);
+}
+
 /* ---------------- toast ---------------- */
 let toastTimer = null;
 function toast(text, undo) {
@@ -1424,9 +1560,10 @@ window.addEventListener("unhandledrejection", (ev) => {
 (async function boot() {
   if ("serviceWorker" in navigator && !DEMO) navigator.serviceWorker.register("./sw.js").catch(() => {});
   S.session = await api.session();
-  api.onAuth((s) => {
+  api.onAuth((s, event) => {
     const was = S.session?.user?.id;
     S.session = s;
+    if (event === "PASSWORD_RECOVERY") S.recovery = true;
     // run outside the auth callback (calling Supabase inside it can stall)
     setTimeout(() => {
       if (s && s.user.id !== was) { S.hh = null; startSession(); }
