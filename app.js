@@ -274,6 +274,14 @@ async function loadMonth() {
   S.spent = new Map();
   for (const t of d.txs) S.spent.set(t.envelope_id, (S.spent.get(t.envelope_id) || 0) + Number(t.amount));
   S.totals = new Map(d.totals.map((t) => [t.envelope_id, { allocated: Number(t.allocated), spent: Number(t.spent) }]));
+  const nowYm = ymOf(todayISO());
+  if (S.month === nowYm) { S.nowAlloc = S.alloc; S.nowSpent = S.spent; }
+  else {
+    const n = await api.monthData(S.hh, nowYm);
+    S.nowAlloc = new Map(n.alloc.map((a) => [a.envelope_id, Number(a.amount)]));
+    S.nowSpent = new Map();
+    for (const t of n.txs) S.nowSpent.set(t.envelope_id, (S.nowSpent.get(t.envelope_id) || 0) + Number(t.amount));
+  }
 }
 async function loadPlan() {
   const rows = await api.allocations(S.hh, S.planMonth);
@@ -311,7 +319,7 @@ function goalCurrent(g) {
   const base = Number(g.current_value);
   if (!env || g.kind === "number") return base;
   const since = g.baseline_at || g.updated_at;
-  const added = (S.goalTx || []).filter((t) => t.envelope_id === env.id && (!since || t.created_at > since)).reduce((n, t) => n + Number(t.amount), 0);
+  const added = (S.goalTx || []).filter((t) => t.envelope_id === env.id && (!since || Date.parse(t.created_at) > Date.parse(since))).reduce((n, t) => n + Number(t.amount), 0);
   return round2(g.kind === "debt" ? base - added : base + added);
 }
 const memberName = (uid) => S.members.find((m) => m.user_id === uid)?.display_name || "";
@@ -360,10 +368,12 @@ function attentionCount() {
   const today = todayISO();
   const ym = ymOf(today);
   let n = 0;
-  if (hasPlan(ym) && S.month === ym) {
+  if (hasPlan(ym) && S.nowAlloc) {
     for (const e of bills()) {
-      const b = billInfo(e, ym);
-      if (b.due && b.state !== "paid" && b.planned > 0 && b.due <= addDaysISO(today, 3)) n++;
+      if (!e.due_day) continue;
+      const planned = S.nowAlloc.get(e.id) || 0;
+      const left = planned - (S.nowSpent.get(e.id) || 0);
+      if (planned > 0 && left > 0.004 && dueDate(ym, e.due_day) <= addDaysISO(today, 3)) n++;
     }
   }
   n += S.reminders.filter((r) => !r.done_at && r.due_on <= addDaysISO(today, 3)).length;
@@ -494,9 +504,12 @@ function viewHome() {
   const everyday = bySection("Everyday");
   const fun = bySection("Fun & personal");
   const spendLeft = [...everyday, ...fun].reduce((n, e) => n + Math.max(0, envNumbers(e).left), 0);
+  const overs = [...everyday, ...fun].map((e) => envNumbers(e).left).filter((l) => l < -0.004);
+  const overCount = overs.length, overBy = -overs.reduce((n, l) => n + l, 0);
   main.append(h("div", { class: "hero" },
     h("div", { class: "label" }, "Left to spend this month"),
     h("div", { class: "value num" }, money(spendLeft, { cents: false })),
+    overBy > 0.004 ? h("div", { class: "small", style: "color:var(--red);font-weight:600" }, `${overCount} envelope${overCount > 1 ? "s are" : " is"} over by ${money(overBy, { cents: false })} in total`) : null,
   ));
 
   const grid = (list) => h("div", { class: "grid3" }, list.map(envCard));
@@ -732,8 +745,8 @@ function goalCard(g) {
   const start = Number(g.start_value), cur = goalCurrent(g), target = Number(g.target_value);
   const env = S.envelopes.find((e) => e.goal_id === g.id);
   const ym = ymOf(todayISO());
-  const planned = env && hasPlan(ym) ? (S.month === ym ? S.alloc.get(env.id) || 0 : 0) : 0;
-  const moved = env && S.month === ym ? S.spent.get(env.id) || 0 : 0;
+  const planned = env && hasPlan(ym) && S.nowAlloc ? S.nowAlloc.get(env.id) || 0 : 0;
+  const moved = env && S.nowSpent ? S.nowSpent.get(env.id) || 0 : 0;
   let frac = 0, big = "", line = "", proj = "";
   if (g.kind === "debt") {
     frac = start > target ? (start - cur) / (start - target) : 1;
@@ -760,7 +773,12 @@ function goalCard(g) {
     bar(frac, g.kind === "debt" ? "" : "blue"),
     env && (planned > 0 || moved > 0) ? h("div", { class: "row between", style: "margin-top:10px" },
       h("div", { class: "small" }, h("b", {}, monthOnly(ym)), left > 0.004 ? `: ${money(left)} to move${moved > 0 ? ` (${money(moved)} moved)` : ""}` : `: ${money(moved)} moved ✓`),
-      left > 0.004 ? h("button", { class: "btn small primary", onclick: async () => { const prev = S.month; S.month = ym; await markBillPaid(env); S.month = prev; } }, "Moved") : null) : null,
+      left > 0.004 ? h("button", { class: "btn small primary", onclick: async () => {
+        const t = await api.addTx({ household_id: S.hh, envelope_id: env.id, amount: left, occurred_on: todayISO(), note: "Moved" });
+        toast(`${env.name} marked moved`, async () => { await api.deleteTx(t.id); reload(); });
+        S.keepScroll = true;
+        await reload();
+      } }, "Moved") : null) : null,
     proj ? h("div", { class: "small muted", style: "margin-top:8px" }, proj) : null,
     g.note ? h("div", { class: "tiny muted", style: "margin-top:6px" }, g.note) : null);
 }
@@ -1321,7 +1339,7 @@ function openEnvelopeEditor(e) {
           if (isNew) {
             const maxSort = Math.max(0, ...S.envelopes.filter((x) => x.section === section).map((x) => x.sort));
             const created = await api.addEnvelope({ household_id: S.hh, sort: maxSort + 1, ...row });
-            for (const ym of [ymOf(todayISO()), ymAdd(ymOf(todayISO()), 1)]) if (hasPlan(ym)) await api.setAlloc(S.hh, ym, created.id, row.default_amount);
+            for (const ym of [ymOf(todayISO()), ymAdd(ymOf(todayISO()), 1)]) if (hasPlan(ym)) await api.setAlloc(S.hh, ym, created.id, row.due_months && !row.due_months.includes(Number(ym.slice(5))) ? 0 : row.default_amount);
           } else {
             await api.updateEnvelope(e.id, row);
           }
@@ -1386,7 +1404,22 @@ window.addEventListener("hashchange", () => {
   window.scrollTo(0, 0);
   render();
 });
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && S.hh) reload(); });
+let bootMonth = ymOf(todayISO());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !S.hh) return;
+  const nowYm = ymOf(todayISO());
+  if (nowYm !== bootMonth) {           // a new month started while the app was open
+    if (S.month === bootMonth) S.month = nowYm;
+    if (S.planMonth === ymAdd(bootMonth, 1)) S.planMonth = ymAdd(nowYm, 1);
+    bootMonth = nowYm;
+  }
+  reload();
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  ev.preventDefault();
+  const msg = String(ev.reason?.message || ev.reason || "");
+  toast(/fetch|network|load failed/i.test(msg) ? "That didn't save. Check your connection and try again." : "Something went wrong: " + msg.slice(0, 80));
+});
 
 (async function boot() {
   if ("serviceWorker" in navigator && !DEMO) navigator.serviceWorker.register("./sw.js").catch(() => {});
